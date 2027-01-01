@@ -88,8 +88,9 @@ pyinstaller --onefile --windowed --name MediaControl ^
 - **缩略图按钮在窗口收进托盘后会丢失。** withdraw 时 explorer 会销毁任务栏按钮，缩略图按钮随之下线；窗口重新映射（`<Map>`）后必须重新 `ThumbBarAddButtons`（幂等：按钮还在时退化为 `ThumbBarUpdateButtons` 刷新状态）。
 - **各模块用自己的 `WinDLL()` 实例，不用 `ctypes.windll` 缓存。** windll 全局共享，多个模块对同名函数（如 `CreateDIBSection`）设置不同 `argtypes` 会互相覆盖——本项目和 `tray_icon` 各自定义了 `BITMAPINFO`，谁后 import 谁的签名生效，另一个模块的调用直接 `TypeError`。
 - **托盘右键菜单用原生 `TrackPopupMenu`。** `tk.Menu.tk_popup` 在托盘场景下点击菜单项只收起菜单、不触发命令（实测 `tk_popup` 正常返回但 command 从未执行），且在回调里销毁窗口会让 grab 循环永不返回。`TPM_RETURNCMD` 是同步返回命令 ID 的，退出流程因此变得可靠。
-- **拖拽用客户端实现。** 无边框窗口下 Tk 会吞掉 `WM_NCLBUTTONDOWN`，`DefWindowProc` 收不到消息，系统移动循环根本不启动（改投 `SC_MOVE` 同样无效）。因此标题栏绑定 `<Button-1>` / `<B1-Motion>`，直接 `geometry("+x+y")` 移动；`WM_NCHITTEST` 只保留边框缩放热区。
+- **拖拽用客户端实现。** 无边框窗口下 Tk 会吞掉 `WM_NCLBUTTONDOWN`，`DefWindowProc` 收不到消息，系统移动循环根本不启动（改投 `SC_MOVE` 同样无效）。因此标题栏绑定 `<Button-1>` / `<B1-Motion>`，用 `SetWindowPos` 只改位置移动（不能用 Tk 的 `geometry("+x+y")`：去标题栏后 Tk 内部边框尺寸已过期，仅改位置也会按过期边框重算窗口大小，宽度凭空 +2px，且每启动一次后首次拖拽再 +2px）；`WM_NCHITTEST` 只保留边框缩放热区。
 - **自绘标题栏必须在窗口真正映射之后安装。** `withdraw` 状态下 `wm_frame()` 拿不到有效的 wrapper 句柄。
+- **去标题栏后要校准 Tk 的几何请求。** 首次映射时窗口还带着系统标题栏；去掉 `WS_CAPTION` 只会扩大客户区、不会收回外框，Tk 记录的客户区会比保存值多出一个标题栏的高度，表现为首次显示底边下沉，且保存的窗口高度每次启动还会继续累加。另外 Tk 对无标题栏边框的宽度换算比实际多约 2px，仅用 `geometry("+x+y")` 移动也会顺手把宽度撑大。安装自绘标题栏后用实测客户区迭代补偿 Tk 的几何请求（校准期间临时放开最小尺寸），让实际大小回到保存值，同时把 Tk 内部请求校正到位；只做一次，避免重置用户拖动后的位置。
 - **几何信息用 `<Configure>` 缓存。** 最小化 / 收托盘时窗口已非 normal 状态，此时再读 `geometry()` 会拿到错误值。
 
 ## 已知限制

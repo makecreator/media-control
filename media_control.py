@@ -16,6 +16,7 @@ import re
 import sys
 import threading
 import tkinter as tk
+from ctypes import wintypes
 from tkinter import font as tkfont
 
 from winrt.windows.media.control import (
@@ -63,6 +64,8 @@ def save_config(cfg):
 
 GEOMETRY_RE = re.compile(r"^(\d+)x(\d+)(?:([+-]\d+)([+-]\d+))?$")
 DEFAULT_SIZE = (316, 235)
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
 
 
 def virtual_screen():
@@ -90,24 +93,88 @@ def is_on_screen(x, y, w, h):
     return True
 
 
-def restore_geometry(root, cfg):
-    """按配置恢复窗口大小与位置；尺寸或位置不合法时回退到默认"""
+def resolve_geometry(cfg):
+    """把配置解析成应恢复的 Tk 几何串；尺寸或位置不合法时回退到默认"""
     geo = str(cfg.get("geometry", "") or "")
     m = GEOMETRY_RE.match(geo)
     if not m:
-        root.geometry(f"{DEFAULT_SIZE[0]}x{DEFAULT_SIZE[1]}")
-        return
+        return f"{DEFAULT_SIZE[0]}x{DEFAULT_SIZE[1]}"
     w = max(int(m.group(1)), 300)
     h = max(int(m.group(2)), 170)
     if m.group(3) is None or m.group(4) is None:
-        root.geometry(f"{w}x{h}")
-        return
+        return f"{w}x{h}"
     x, y = int(m.group(3)), int(m.group(4))
     if not is_on_screen(x, y, w, h):
         # 保存的位置已经不在任何屏幕里，只恢复大小
-        root.geometry(f"{w}x{h}")
-        return
-    root.geometry(f"{w}x{h}{x:+d}{y:+d}")
+        return f"{w}x{h}"
+    return f"{w}x{h}{x:+d}{y:+d}"
+
+
+def restore_geometry(root, cfg):
+    """按配置恢复窗口大小与位置；返回应用的几何串"""
+    target = resolve_geometry(cfg)
+    root.geometry(target)
+    return target
+
+
+def apply_captionless_geometry(root, target):
+    """首次映射并去掉系统标题栏后，把窗口客户区校准回 target 指定的大小/位置。
+
+    窗口最初是带系统标题栏映射的：去掉 WS_CAPTION 只会扩大客户区，不会收回
+    外框，Tk 报告的客户区因此凭空多出一个标题栏的高度；若按这个值写回配置，
+    每次启动底边都会下沉，高度还会不断累加。另外 Tk 对无标题栏边框的换算与
+    实际窗口并不一致（宽度会多算约 2px），所以这里用实测客户区迭代补偿 Tk
+    的几何请求，直到实际大小等于保存值。校准后 Tk 内部请求也与实际一致，
+    之后拖拽、收托盘再唤回都不会再漂移。
+    """
+    m = GEOMETRY_RE.match(target or "")
+    if not m:
+        return False
+    w, h = int(m.group(1)), int(m.group(2))
+    has_pos = m.group(3) is not None and m.group(4) is not None
+    pos = f"{int(m.group(3)):+d}{int(m.group(4)):+d}" if has_pos else ""
+    req_w, req_h = w, h
+    ok = False
+    try:
+        # 临时放开最小尺寸：接近最小值时 Tk 会按带标题栏的旧边框夹取尺寸
+        root.minsize(1, 1)
+        for _ in range(4):
+            root.geometry(f"{req_w}x{req_h}{pos}")
+            root.update_idletasks()
+            aw, ah = root.winfo_width(), root.winfo_height()
+            if (aw, ah) == (w, h):
+                ok = True
+                break
+            req_w += w - aw
+            req_h += h - ah
+    except Exception:
+        ok = False
+    finally:
+        try:
+            root.minsize(300, 170)
+            root.update_idletasks()
+        except Exception:
+            pass
+    return ok
+
+
+def move_window(root, x, y):
+    """只移动顶层窗口，不改大小与层级。
+
+    自绘标题栏去掉了 WS_CAPTION，Tk 对无标题栏边框的换算与实际窗口不一致；
+    此时若用 root.geometry("+x+y") 仅改位置，Tk 会顺带按自己的换算重新应用
+    一次大小，导致宽度凭空 +2px。所以拖拽只改位置，走 Win32 SetWindowPos。
+    """
+    try:
+        hwnd = int(root.wm_frame(), 16)
+        u = ctypes.WinDLL("user32")
+        u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   wintypes.UINT]
+        return bool(u.SetWindowPos(hwnd, None, int(x), int(y), 0, 0,
+                                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+    except Exception:
+        return False
 
 
 class MediaControlApp:
@@ -141,7 +208,7 @@ class MediaControlApp:
         root.configure(bg="#f9f9f9")
         root.minsize(300, 170)
         # 默认窗口大小/位置；若配置里存有上次关闭时的几何信息则沿用
-        restore_geometry(root, cfg)
+        self._target_geo = restore_geometry(root, cfg)
 
         # 记录正常状态下的几何，供最小化/关闭（此时已非 normal）时保存
         self._last_geo = None
@@ -184,6 +251,17 @@ class MediaControlApp:
             print(f"托盘图标初始化失败: {e}", file=sys.stderr)
 
     # ---------------- 显示 / 隐藏 ----------------
+    def _apply_initial_geometry(self):
+        """首次显示并去掉系统标题栏后，把窗口校正回保存时的客户区大小与位置。
+
+        首次映射时窗口还带着系统标题栏，去掉标题栏只会扩大客户区、不会收回外框；
+        不校正的话首次显示就会比保存位置低一个标题栏，且保存的客户区高度每次启动
+        还会再增加一个标题栏。校正只在安装自绘标题栏时做一次，之后托盘唤回不会
+        重置用户拖动过的位置。
+        """
+        if not apply_captionless_geometry(self.root, self._target_geo):
+            print("窗口几何校正失败，首次显示位置可能偏移", file=sys.stderr)
+
     def show_window(self):
         try:
             self.root.deiconify()
@@ -197,6 +275,7 @@ class MediaControlApp:
                 import custom_title
                 hwnd = int(self.root.wm_frame(), 16)
                 self._ctitle = custom_title.CustomTitle(hwnd)
+                self._apply_initial_geometry()
             except Exception as e:
                 print(f"自绘标题栏初始化失败: {e}", file=sys.stderr)
         try:
@@ -238,7 +317,10 @@ class MediaControlApp:
         off = getattr(self, "_drag_off", None)
         if not off:
             return
-        self.root.geometry(f"+{event.x_root - off[0]}+{event.y_root - off[1]}")
+        x = event.x_root - off[0]
+        y = event.y_root - off[1]
+        if not move_window(self.root, x, y):
+            self.root.geometry(f"+{x}+{y}")
 
     def _toggle_min(self):
         self._close_opacity_popup()
